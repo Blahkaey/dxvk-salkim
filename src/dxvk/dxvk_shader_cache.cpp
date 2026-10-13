@@ -7,6 +7,8 @@
 
 namespace dxvk {
 
+  constexpr char ShaderCacheVersion[] = DXVK_VERSION "-partydeck-2";
+
   DxvkShaderCache::Instance DxvkShaderCache::s_instance;
 
   DxvkShaderCache::DxvkShaderCache()
@@ -37,6 +39,10 @@ namespace dxvk {
     k.name = name;
     k.createInfo = options;
 
+    std::unique_lock lock(m_fileMutex);
+    if (m_status.load() != Status::OpenReadWrite)
+      return nullptr;
+
     auto entry = m_lut.find(k);
 
     if (entry == m_lut.end()) {
@@ -53,17 +59,28 @@ namespace dxvk {
         ", metadata: ", entry->second.metadataSize, ")"));
     }
 
-    std::unique_lock lock(m_fileMutex);
-    auto shader = loadCachedShaderLocked(entry->first, entry->second);
+    Rc<DxvkIrShader> shader;
+    try {
+      shader = loadCachedShaderLocked(entry->first, entry->second);
+    } catch (const std::exception& error) {
+      Logger::warn(str::format("Failed to read shader cache: ", error.what()));
+    }
 
     if (!shader) {
       Logger::warn(str::format("Failed to load cached shader ", name));
 
       m_lut.clear();
-      if (!openWriteOnlyLocked())
-        Logger::warn(str::format("Failed to re-initialize shader cache ", name));
-
-      m_status.store(Status::OpenWriteOnly);
+      try {
+        if (openWriteOnlyLocked()) {
+          m_status.store(Status::OpenWriteOnly);
+        } else {
+          Logger::warn(str::format("Failed to re-initialize shader cache ", name));
+          disableLocked();
+        }
+      } catch (const std::exception& error) {
+        Logger::warn(str::format("Failed to reset shader cache: ", error.what()));
+        disableLocked();
+      }
     }
 
     return shader;
@@ -77,6 +94,10 @@ namespace dxvk {
     LutKey k = { };
     k.name = shader->debugName();
     k.createInfo = shader->getShaderCreateInfo();
+
+    std::unique_lock fileLock(m_fileMutex);
+    if (m_status.load() < Status::OpenWriteOnly)
+      return;
 
     if (m_lut.find(k) == m_lut.end()) {
       std::unique_lock lock(m_writeMutex);
@@ -106,7 +127,15 @@ namespace dxvk {
     if (status != Status::Uninitialized)
       return status;
 
-    status = tryInitializeLocked();
+    try {
+      status = tryInitializeLocked();
+    } catch (const std::exception& error) {
+      Logger::warn(str::format("Failed to initialize shader cache: ", error.what()));
+      status = Status::CacheDisabled;
+    }
+
+    if (status == Status::CacheDisabled)
+      disableLocked();
 
     m_status.store(status);
     return status;
@@ -132,8 +161,6 @@ namespace dxvk {
 
 
   bool DxvkShaderCache::openReadWriteLocked() {
-    // Try to open both files in read-only mode for now, re-open
-    // in read-write mode when we actually add new cache entries.
     auto path = m_filePaths.directory + env::PlatformDirSlash;
 
     auto flags = util::FileFlags(
@@ -153,10 +180,12 @@ namespace dxvk {
 
 
   bool DxvkShaderCache::openWriteOnlyLocked() {
-    // Didn't have a lot of success so far, nuke the files and retry.
+    // A recreated pair must never retain offsets from the discarded files.
+    m_lut.clear();
     auto path = m_filePaths.directory + env::PlatformDirSlash;
 
     auto flags = util::FileFlags(
+      util::FileFlag::AllowRead,
       util::FileFlag::AllowWrite,
       util::FileFlag::Truncate,
       util::FileFlag::Exclusive);
@@ -187,7 +216,7 @@ namespace dxvk {
 
     LutHeader header = { };
     header.magic = { 'D', 'X', 'V', 'K' };
-    header.versionString = DXVK_VERSION;
+    header.versionString = ShaderCacheVersion;
 
     if (!writeHeader(m_lutFile, header)) {
       Logger::warn(str::format("Failed to write cache header: ", path + m_filePaths.lutFile));
@@ -198,37 +227,56 @@ namespace dxvk {
   }
 
 
+  void DxvkShaderCache::disableLocked() {
+    m_lut.clear();
+    m_binFile = util::File();
+    m_lutFile = util::File();
+    m_status.store(Status::CacheDisabled);
+  }
+
+
   bool DxvkShaderCache::parseLut() {
     LutHeader header;
+    Reader reader = { m_lutFile, 0u, m_lutFile.size() };
+    if (reader.end > MaxLutSize) {
+      Logger::warn("Shader cache look-up table exceeds the cache budget.");
+      return false;
+    }
 
-    size_t size = m_lutFile.size();
-    size_t offset = 0u;
-
-    if (!readBytes(m_lutFile, header.magic.data(), offset, header.magic.size())
-     || !readString(m_lutFile, offset, header.versionString)) {
+    if (!reader.readBytes(header.magic.data(), header.magic.size())
+     || header.magic != std::array<char, 4u>{ 'D', 'X', 'V', 'K' }
+     || !reader.readString(header.versionString)) {
       Logger::warn("Failed to parse cache file header.");
       return false;
     }
 
-    if (header.versionString != DXVK_VERSION) {
-      Logger::warn(str::format("Cache was created with DXVK version ", header.versionString,
-        ", but current version is ", DXVK_VERSION, ". Discarding old cache."));
+    if (header.versionString != ShaderCacheVersion) {
+      Logger::warn(str::format("Cache was created with version ", header.versionString,
+        ", but current version is ", ShaderCacheVersion, ". Discarding old cache."));
       return false;
     }
 
-    while (offset < size) {
+    decltype(m_lut) lut;
+    size_t cacheSize = m_binFile.size();
+
+    while (reader.remaining()) {
       LutKey k;
       LutEntry e;
 
-      if (!readShaderLutEntry(k, e, offset)) {
+      if (!readShaderLutEntry(reader, k, e)
+       || !e.binarySize || !e.metadataSize
+       || uint64_t(e.binarySize) + e.metadataSize > MaxRecordSize
+       || e.offset > cacheSize
+       || e.binarySize > cacheSize - e.offset
+       || e.metadataSize > cacheSize - e.offset - e.binarySize) {
         Logger::warn("Failed to parse cache look-up table.");
         return false;
       }
 
-      m_lut.insert_or_assign(k, e);
+      lut.insert_or_assign(std::move(k), e);
     }
 
-    auto cacheSize = m_binFile.size();;
+    m_lut = std::move(lut);
 
     std::stringstream message;
     message << "Cache: " << m_lut.size() << " shaders (";
@@ -245,7 +293,6 @@ namespace dxvk {
     Logger::info(message.str());
     return true;
   }
-
 
   bool DxvkShaderCache::writeShaderXfbInfo(util::File& stream, const dxbc_spv::ir::IoXfbInfo& xfb) {
     return writeString(stream, xfb.semanticName)
@@ -273,30 +320,44 @@ namespace dxvk {
 
 
   Rc<DxvkIrShader> DxvkShaderCache::loadCachedShaderLocked(const LutKey& key, const LutEntry& entry) {
+    size_t size = m_binFile.size();
+    if (!entry.binarySize || !entry.metadataSize
+     || uint64_t(entry.binarySize) + entry.metadataSize > MaxRecordSize
+     || entry.offset > size
+     || entry.binarySize > size - entry.offset
+     || entry.metadataSize > size - entry.offset - entry.binarySize)
+      return nullptr;
+
     std::vector<uint8_t> ir(entry.binarySize);
+    Reader binary = { m_binFile, size_t(entry.offset), size_t(entry.offset) + entry.binarySize };
 
-    size_t offset = entry.offset;
-
-    if (!readBytes(m_binFile, ir.data(), offset, entry.binarySize)) {
+    if (!binary.readBytes(ir.data(), ir.size())) {
       Logger::warn("Failed to read cached shader binary");
       return nullptr;
     }
 
-    if (entry.checksum != bit::fnv1a_hash(ir.data(), ir.size())) {
-      Logger::warn("Checksum mismatch for cached shader");
+    std::vector<uint8_t> metadataBytes(entry.metadataSize);
+    Reader reader = { m_binFile, binary.end, binary.end + entry.metadataSize };
+    if (!reader.readBytes(metadataBytes.data(), metadataBytes.size()))
+      return nullptr;
+
+    uint64_t checksum = bit::fnv1a_iter(
+      bit::fnv1a_hash(ir.data(), ir.size()),
+      bit::fnv1a_hash(metadataBytes.data(), metadataBytes.size()));
+    if (entry.checksum != checksum) {
+      Logger::warn("Checksum mismatch for cached shader or metadata");
       return nullptr;
     }
 
+    reader.offset = binary.end;
     DxvkShaderMetadata metadata;
-
-    if (!readShaderMetadata(m_binFile, offset, metadata)) {
+    if (!readShaderMetadata(reader, metadata)) {
       Logger::warn("Failed to read cached shader metadata");
       return nullptr;
     }
 
     DxvkPipelineLayoutBuilder layout;
-
-    if (!readShaderLayout(m_binFile, offset, layout)) {
+    if (!readShaderLayout(reader, layout) || reader.remaining()) {
       Logger::warn("Failed to read cached shader binding layout");
       return nullptr;
     }
@@ -304,11 +365,11 @@ namespace dxvk {
     return new DxvkIrShader(key.name, key.createInfo, std::move(metadata), std::move(layout), std::move(ir));
   }
 
-
   bool DxvkShaderCache::writeShaderLutEntry(DxvkIrShader& shader, const LutEntry& entry) {
     return writeString(m_lutFile, shader.debugName())
         && writeShaderCreateInfo(m_lutFile, shader.getShaderCreateInfo())
-        && write(m_lutFile, entry);
+        && write(m_lutFile, entry)
+        && m_lutFile.size() <= MaxLutSize;
   }
 
 
@@ -322,22 +383,22 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::readShaderIo(util::File& stream, size_t& offset, DxvkShaderIo& io) {
+  bool DxvkShaderCache::readShaderIo(Reader& reader, DxvkShaderIo& io) {
     uint8_t varCount = 0u;
 
-    if (!read(stream, offset, varCount))
+    if (!reader.read(varCount) || varCount > reader.remaining() / 14u)
       return false;
 
     for (uint32_t i = 0u; i < varCount; i++) {
       DxvkShaderIoVar var = { };
 
-      if (!read(stream, offset, var.builtIn)
-       || !read(stream, offset, var.location)
-       || !read(stream, offset, var.componentIndex)
-       || !read(stream, offset, var.componentCount)
-       || !read(stream, offset, var.isPatchConstant)
-       || !read(stream, offset, var.semanticIndex)
-       || !readString(stream, offset, var.semanticName))
+      if (!reader.read(var.builtIn)
+       || !reader.read(var.location)
+       || !reader.read(var.componentIndex)
+       || !reader.read(var.componentCount)
+       || !reader.read(var.isPatchConstant)
+       || !reader.read(var.semanticIndex)
+       || !reader.readString(var.semanticName))
         return false;
 
       io.add(std::move(var));
@@ -347,29 +408,29 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::readShaderMetadata(util::File& stream, size_t& offset, DxvkShaderMetadata& metadata) {
-    bool status = read(stream, offset, metadata.stage)
-               && read(stream, offset, metadata.flags)
-               && read(stream, offset, metadata.specConstantMask)
-               && readShaderIo(stream, offset, metadata.inputs)
-               && readShaderIo(stream, offset, metadata.outputs)
-               && read(stream, offset, metadata.inputTopology)
-               && read(stream, offset, metadata.outputTopology)
-               && read(stream, offset, metadata.flatShadingInputs)
-               && read(stream, offset, metadata.rasterizedStream)
-               && read(stream, offset, metadata.patchVertexCount);
+  bool DxvkShaderCache::readShaderMetadata(Reader& reader, DxvkShaderMetadata& metadata) {
+    bool status = reader.read(metadata.stage)
+               && reader.read(metadata.flags)
+               && reader.read(metadata.specConstantMask)
+               && readShaderIo(reader, metadata.inputs)
+               && readShaderIo(reader, metadata.outputs)
+               && reader.read(metadata.inputTopology)
+               && reader.read(metadata.outputTopology)
+               && reader.read(metadata.flatShadingInputs)
+               && reader.read(metadata.rasterizedStream)
+               && reader.read(metadata.patchVertexCount);
 
     for (auto& xfb : metadata.xfbStrides)
-      status = status && read(stream, offset, xfb);
+      status = status && reader.read(xfb);
 
     return status;
   }
 
 
-  bool DxvkShaderCache::readShaderLayout(util::File& stream, size_t& offset, DxvkPipelineLayoutBuilder& layout) {
+  bool DxvkShaderCache::readShaderLayout(Reader& reader, DxvkPipelineLayoutBuilder& layout) {
     VkShaderStageFlags stageMask = { };
 
-    if (!read(stream, offset, stageMask))
+    if (!reader.read(stageMask))
       return false;
 
     layout = DxvkPipelineLayoutBuilder(stageMask);
@@ -377,13 +438,13 @@ namespace dxvk {
     // Read push data blocks
     uint32_t pushDataMask = 0u;
 
-    if (!read(stream, offset, pushDataMask))
+    if (!reader.read(pushDataMask))
       return false;
 
     for (uint32_t i = 0u; i < bit::popcnt(pushDataMask); i++) {
       DxvkPushDataBlock block = { };
 
-      if (!read(stream, offset, block))
+      if (!reader.read(block))
         return false;
 
       layout.addPushData(block);
@@ -392,13 +453,13 @@ namespace dxvk {
     // Read shader binding info
     uint32_t bindingCount = 0u;
 
-    if (!read(stream, offset, bindingCount))
+    if (!reader.read(bindingCount) || bindingCount > reader.remaining() / sizeof(DxvkShaderDescriptor))
       return false;
 
     for (uint32_t i = 0u; i < bindingCount; i++) {
       DxvkShaderDescriptor binding = { };
 
-      if (!read(stream, offset, binding))
+      if (!reader.read(binding))
         return false;
 
       layout.addBindings(1u, &binding);
@@ -407,13 +468,13 @@ namespace dxvk {
     // Read sampler heap mappings
     uint32_t samplerHeapCount = 0u;
 
-    if (!read(stream, offset, samplerHeapCount))
+    if (!reader.read(samplerHeapCount) || samplerHeapCount > reader.remaining() / sizeof(DxvkShaderBinding))
       return false;
 
     for (uint32_t i = 0u; i < samplerHeapCount; i++) {
       DxvkShaderBinding binding = { };
 
-      if (!read(stream, offset, binding))
+      if (!reader.read(binding))
         return false;
 
       layout.addSamplerHeap(binding);
@@ -422,13 +483,13 @@ namespace dxvk {
     // Read spec data mappings
     uint32_t specDataCount = 0u;
 
-    if (!read(stream, offset, specDataCount))
+    if (!reader.read(specDataCount) || specDataCount > reader.remaining() / sizeof(DxvkShaderBinding))
       return false;
 
     for (uint32_t i = 0u; i < specDataCount; i++) {
       DxvkShaderBinding binding = { };
 
-      if (!read(stream, offset, binding))
+      if (!reader.read(binding))
         return false;
 
       layout.addSpecDataBuffer(binding);
@@ -438,37 +499,44 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::readShaderXfbInfo(util::File& stream, size_t& offset, dxbc_spv::ir::IoXfbInfo& xfb) {
-    return readString(stream, offset, xfb.semanticName)
-        && read(stream, offset, xfb.semanticIndex)
-        && read(stream, offset, xfb.componentMask)
-        && read(stream, offset, xfb.stream)
-        && read(stream, offset, xfb.buffer)
-        && read(stream, offset, xfb.offset)
-        && read(stream, offset, xfb.stride);
+  bool DxvkShaderCache::readShaderXfbInfo(Reader& reader, dxbc_spv::ir::IoXfbInfo& xfb) {
+    return reader.readString(xfb.semanticName)
+        && reader.read(xfb.semanticIndex)
+        && reader.read(xfb.componentMask)
+        && reader.read(xfb.stream)
+        && reader.read(xfb.buffer)
+        && reader.read(xfb.offset)
+        && reader.read(xfb.stride);
  }
 
 
-  bool DxvkShaderCache::readShaderLutKey(util::File& stream, size_t& offset, LutKey& key) {
-    bool status = readString(stream, offset, key.name)
-               && read(stream, offset, key.createInfo.options)
-               && read(stream, offset, key.createInfo.flatShadingInputs)
-               && read(stream, offset, key.createInfo.rasterizedStream);
+  bool DxvkShaderCache::readShaderLutKey(Reader& reader, LutKey& key) {
+    bool status = reader.readString(key.name)
+               && reader.read(key.createInfo.options)
+               && reader.read(key.createInfo.flatShadingInputs)
+               && reader.read(key.createInfo.rasterizedStream);
 
     uint32_t xfbCount = 0u;
-    status = status && read(stream, offset, xfbCount);
+    status = status && reader.read(xfbCount);
 
-    key.createInfo.xfbEntries.resize(xfbCount);
+    // Each stream-output entry needs a string length and eight scalar bytes.
+    if (!status || reader.remaining() < sizeof(LutEntry)
+     || xfbCount > (reader.remaining() - sizeof(LutEntry)) / 10u)
+      return false;
 
-    for (uint32_t i = 0u; i < xfbCount; i++)
-      status = status && readShaderXfbInfo(stream, offset, key.createInfo.xfbEntries[i]);
+    for (uint32_t i = 0u; i < xfbCount; i++) {
+      dxbc_spv::ir::IoXfbInfo xfb;
+      if (!readShaderXfbInfo(reader, xfb))
+        return false;
+      key.createInfo.xfbEntries.push_back(std::move(xfb));
+    }
 
     return status;
   }
 
 
-  bool DxvkShaderCache::readShaderLutEntry(LutKey& key, LutEntry& entry, size_t& offset) {
-    return readShaderLutKey(m_lutFile, offset, key) && read(m_lutFile, offset, entry);
+  bool DxvkShaderCache::readShaderLutEntry(Reader& reader, LutKey& key, LutEntry& entry) {
+    return readShaderLutKey(reader, key) && reader.read(entry);
   }
 
 
@@ -502,18 +570,30 @@ namespace dxvk {
       if (drain) {
         std::unique_lock fileLock(m_fileMutex);
 
-        for (const auto& shader : localQueue) {
-          if (!writeShaderToCache(*shader)) {
-            Logger::err("Failed to write cache file.");
-            m_status = Status::CacheDisabled;
+        if (m_status.load() < Status::OpenWriteOnly)
+          return;
+
+        try {
+          for (const auto& shader : localQueue) {
+            if (!writeShaderToCache(*shader)) {
+              Logger::warn("Failed to write cache file; disabling shader cache.");
+              disableLocked();
+              return;
+            }
+          }
+
+          if (!m_binFile.flush() || !m_lutFile.flush()) {
+            Logger::warn("Failed to flush cache file; disabling shader cache.");
+            disableLocked();
             return;
           }
+        } catch (const std::exception& error) {
+          Logger::warn(str::format("Failed to write shader cache: ", error.what()));
+          disableLocked();
+          return;
         }
 
         localQueue.clear();
-
-        m_binFile.flush();
-        m_lutFile.flush();
       }
     }
   }
@@ -586,6 +666,8 @@ namespace dxvk {
 
   std::optional<DxvkShaderCache::LutEntry> DxvkShaderCache::writeShaderBinary(util::File& stream, DxvkIrShader& shader) {
     auto [data, size] = shader.getSerializedIr();
+    if (size > MaxRecordSize)
+      return std::nullopt;
 
     LutEntry entry = { };
     entry.offset = stream.size();
@@ -598,7 +680,14 @@ namespace dxvk {
 
 
     entry.metadataSize = uint32_t(uint64_t(stream.size()) - (entry.offset + entry.binarySize));
-    entry.checksum = bit::fnv1a_hash(data, size);
+    if (entry.metadataSize > MaxRecordSize - entry.binarySize)
+      return std::nullopt;
+    std::vector<uint8_t> metadata(entry.metadataSize);
+    if (!stream.read(entry.offset + entry.binarySize, metadata.size(), metadata.data()))
+      return std::nullopt;
+
+    entry.checksum = bit::fnv1a_iter(
+      bit::fnv1a_hash(data, size), bit::fnv1a_hash(metadata.data(), metadata.size()));
     return std::make_optional(entry);
   }
 
