@@ -24,6 +24,8 @@ namespace dxvk {
    * The implementation creates two files that can trivially grow by appending
    * data to them: A binary blob that contains the actual serialized IR as well
    * as shader metadata, and a look-up table
+   * Cache reads are bounded by their file or record, and failed validation
+   * discards the cache. The caller can always compile the original shader.
    */
   class DxvkShaderCache {
 
@@ -80,6 +82,10 @@ namespace dxvk {
 
   private:
 
+    // Oversized acceleration records are cache misses, not renderer requirements.
+    static constexpr size_t MaxRecordSize = 64u * 1024u * 1024u;
+    static constexpr size_t MaxLutSize = 64u * 1024u * 1024u;
+
     struct Instance {
       dxvk::mutex               mutex;
       dxvk::condition_variable  cond;
@@ -108,6 +114,47 @@ namespace dxvk {
       uint32_t binarySize = 0u;
       uint32_t metadataSize = 0u;
       uint64_t checksum = 0u;
+    };
+
+    struct Reader {
+      util::File& file;
+      size_t offset;
+      size_t end;
+
+      size_t remaining() const {
+        return end - offset;
+      }
+
+      bool readBytes(void* data, size_t size) {
+        if (size > remaining() || !file.read(offset, size, data))
+          return false;
+
+        offset += size;
+        return true;
+      }
+
+      bool readString(std::string& string) {
+        uint16_t size = 0u;
+        if (!read(size) || size > remaining())
+          return false;
+
+        string.resize(size);
+        return readBytes(string.data(), size);
+      }
+
+      template<typename T, std::enable_if_t<std::is_trivially_copyable_v<T>, bool> = true>
+      bool read(T& value) {
+        if constexpr (std::is_same_v<T, bool>) {
+          uint8_t byte = 0u;
+          if (!readBytes(&byte, sizeof(byte)) || byte > 1u)
+            return false;
+
+          value = bool(byte);
+          return true;
+        } else {
+          return readBytes(&value, sizeof(value));
+        }
+      }
     };
 
     enum class Status : uint32_t {
@@ -147,6 +194,8 @@ namespace dxvk {
 
     bool openWriteOnlyLocked();
 
+    void disableLocked();
+
     bool parseLut();
 
     Rc<DxvkIrShader> loadCachedShaderLocked(const LutKey& key, const LutEntry& entry);
@@ -155,7 +204,7 @@ namespace dxvk {
 
     bool writeShaderToCache(DxvkIrShader& shader);
 
-    bool readShaderLutEntry(LutKey& key, LutEntry& entry, size_t& offset);
+    bool readShaderLutEntry(Reader& reader, LutKey& key, LutEntry& entry);
 
     void runWriter();
 
@@ -175,15 +224,15 @@ namespace dxvk {
 
     static bool writeHeader(util::File& stream, const LutHeader& header);
 
-    static bool readShaderIo(util::File& stream, size_t& offset, DxvkShaderIo& io);
+    static bool readShaderIo(Reader& reader, DxvkShaderIo& io);
 
-    static bool readShaderXfbInfo(util::File& stream, size_t& offset, dxbc_spv::ir::IoXfbInfo& xfb);
+    static bool readShaderXfbInfo(Reader& reader, dxbc_spv::ir::IoXfbInfo& xfb);
 
-    static bool readShaderLutKey(util::File& stream, size_t& offset, LutKey& key);
+    static bool readShaderLutKey(Reader& reader, LutKey& key);
 
-    static bool readShaderMetadata(util::File& stream, size_t& offset, DxvkShaderMetadata& metadata);
+    static bool readShaderMetadata(Reader& reader, DxvkShaderMetadata& metadata);
 
-    static bool readShaderLayout(util::File& stream, size_t& offset, DxvkPipelineLayoutBuilder& layout);
+    static bool readShaderLayout(Reader& reader, DxvkPipelineLayoutBuilder& layout);
 
     static bool writeBytes(util::File& stream, const char* data, size_t size) {
       return stream.append(size, data);
@@ -200,31 +249,6 @@ namespace dxvk {
     template<typename T, std::enable_if_t<std::is_trivially_copyable_v<T>, bool> = true>
     static bool write(util::File& stream, const T& data) {
       return writeBytes(stream, reinterpret_cast<const char*>(&data), sizeof(data));
-    }
-
-    static bool readBytes(util::File& stream, char* data, size_t& offset, size_t size) {
-      bool result = stream.read(offset, size, data);
-      offset += size;
-      return result;
-    }
-
-    static bool readBytes(util::File& stream, uint8_t* data, size_t& offset, size_t size) {
-      return readBytes(stream, reinterpret_cast<char*>(data), offset, size);
-    }
-
-    static bool readString(util::File& stream, size_t& offset, std::string& string) {
-      uint16_t len = 0u;
-
-      if (!read(stream, offset, len))
-        return false;
-
-      string.resize(len);
-      return readBytes(stream, string.data(), offset, len);
-    }
-
-    template<typename T, std::enable_if_t<std::is_trivially_copyable_v<T>, bool> = true>
-    static bool read(util::File& stream, size_t& offset, T& data) {
-      return readBytes(stream, reinterpret_cast<char*>(&data), offset, sizeof(data));
     }
 
   };
