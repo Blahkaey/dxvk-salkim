@@ -2724,22 +2724,21 @@ namespace dxvk {
       VkDeviceSize memoryEvicted = 0u;
 
       for (auto a = chunk.allocationList; a; a = a->m_nextInChunk) {
-        if (!a->flags().test(DxvkAllocationFlag::CanMove))
-          continue;
+        Rc<DxvkPagedResource> resource;
 
-        // Look up resource by its cookie
-        auto entry = m_resourceMap.find(a->m_resourceCookie);
+        {
+          std::lock_guard lock(m_resourceMutex);
 
-        if (entry == m_resourceMap.end())
-          continue;
+          if (!a->flags().test(DxvkAllocationFlag::CanMove))
+            continue;
 
-        // Try to acquire resource and request its eviction
-        auto resource = entry->second->tryAcquire();
+          auto entry = m_resourceMap.find(a->m_resourceCookie);
 
-        if (!resource)
-          continue;
+          if (entry != m_resourceMap.end() && entry->second->requestEviction())
+            resource = entry->second->tryAcquire();
+        }
 
-        if (resource->requestEviction()) {
+        if (resource) {
           m_relocations.addResource(std::move(resource), a, DxvkAllocationMode::NoDeviceMemory);
           memoryEvicted += a->getMemoryInfo().size;
         }
